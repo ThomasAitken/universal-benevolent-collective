@@ -37,6 +37,7 @@ from ubc_node.release.release_manifest import (
     verify_release_manifest,
     write_release_manifest,
 )
+from ubc_node.research.catalogue import AdmissionDecision
 from ubc_node.research.supervisor import ResearchProject
 
 
@@ -92,6 +93,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     stop = subcommands.add_parser("research-stop", help="Revoke a project's research authority.")
     stop.add_argument("project", type=Path)
+    charter = subcommands.add_parser(
+        "research-charter", help="Review and decide research charters."
+    )
+    charter.add_argument("project", type=Path)
+    charter_commands = charter.add_subparsers(dest="charter_command", required=True)
+    charter_commands.add_parser("show", help="Print charter history and cited discovery entries.")
+    decide = charter_commands.add_parser("decide", help="Record a decision on one revision.")
+    decide.add_argument("revision")
+    decide.add_argument("decision", type=AdmissionDecision, choices=list(AdmissionDecision))
+    decide.add_argument("--operator", required=True)
+    decide.add_argument("--reason", required=True)
     demo = subcommands.add_parser("demo", help="Run or resume the Phase 5 fixture demonstration.")
     demo.add_argument(
         "--workspace",
@@ -148,12 +160,14 @@ def run(argv: Sequence[str] | None = None) -> int:
         print(f"Release manifest: {arguments.output}")
     elif arguments.command == "quarantine":
         return _run_quarantine(arguments)
-    elif arguments.command in {"research-activity", "research-stop"}:
+    elif arguments.command in {"research-activity", "research-stop", "research-charter"}:
         try:
             project = ResearchProject(arguments.project)
             if arguments.command == "research-stop":
                 project.stop()
                 print(f"Research project stopped: {arguments.project}")
+            elif arguments.command == "research-charter":
+                _run_research_charter(project, arguments)
             else:
                 if not arguments.follow and not arguments.project.is_dir():
                     raise FileNotFoundError(
@@ -162,7 +176,7 @@ def run(argv: Sequence[str] | None = None) -> int:
                 _print_research_activity(project, follow=arguments.follow)
         except KeyboardInterrupt:
             return 130
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, sqlite3.Error) as error:
             print(f"research project failed: {error}", file=sys.stderr)
             return 1
     elif arguments.command == "research":
@@ -217,6 +231,26 @@ def _print_research_activity(project: ResearchProject, *, follow: bool) -> None:
         if not follow:
             return
         sleep(0.5)
+
+
+def _run_research_charter(project: ResearchProject, arguments: argparse.Namespace) -> None:
+    if arguments.charter_command == "show":
+        entries = [
+            {
+                "revision": revision.to_record(),
+                "discovery": project.discovery_event(revision.discovery).to_record(),
+            }
+            for revision in project.catalogue.history()
+        ]
+        print(json.dumps(entries, indent=2))
+    else:
+        project.catalogue.decide(
+            arguments.revision,
+            arguments.decision,
+            operator=arguments.operator,
+            reason=arguments.reason,
+        )
+        print(f"Charter {arguments.revision}: {arguments.decision}")
 
 
 async def _run_research(arguments: argparse.Namespace) -> int:

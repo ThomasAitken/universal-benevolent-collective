@@ -62,6 +62,9 @@
         "browser_launcher": {
           "$ref": "#/$defs/component"
         },
+        "charter_catalogue": {
+          "$ref": "#/$defs/component"
+        },
         "download_quarantine": {
           "$ref": "#/$defs/component"
         },
@@ -87,6 +90,7 @@
       "required": [
         "supervisor",
         "research_supervisor",
+        "charter_catalogue",
         "page_reader",
         "executable_policy",
         "audit_writer",

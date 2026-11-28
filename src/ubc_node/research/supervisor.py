@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import os
+import sqlite3
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -25,6 +26,14 @@ from ubc_node.core.contracts import (
     TaskSpec,
 )
 from ubc_node.core.event_log import JsonlEventLog
+from ubc_node.research.catalogue import (
+    AdmissionDecision,
+    Charter,
+    CharterCatalogue,
+    CharterRevision,
+    DiscoveryNotes,
+    DiscoveryRef,
+)
 from ubc_node.research.page_reader import PageHTTPError, PageReader, PageRetrieval, PageSnapshot
 from ubc_node.research.public_web import (
     Redirect,
@@ -32,9 +41,11 @@ from ubc_node.research.public_web import (
     SearchProvider,
     WebByteBudget,
     WebByteBudgetExhausted,
+    WebReadError,
+    public_https_url,
 )
 
-_STOP_POLL_SECONDS = 0.1
+_AUTHORITY_POLL_SECONDS = 0.1
 _MAX_CHECKPOINT_BYTES = 64 * 1024
 
 
@@ -42,7 +53,7 @@ class _BudgetExhausted(RuntimeError):
     pass
 
 
-class _ProjectStopped(RuntimeError):
+class _AuthorityRevoked(RuntimeError):
     pass
 
 
@@ -52,6 +63,7 @@ class ResearchProject:
     def __init__(self, directory: Path) -> None:
         self._directory = directory.resolve()
         self._stop_marker = self._directory / "stopped"
+        self.catalogue = CharterCatalogue(self._directory)
 
     @property
     def stopped(self) -> bool:
@@ -82,6 +94,15 @@ class ResearchProject:
         """Locate one run's journal within this project."""
         return JsonlEventLog(self._directory / f"{UUID(run_id).hex}.jsonl")
 
+    def discovery_event(self, reference: DiscoveryRef) -> RunEvent:
+        """Read the exact discovery entry that a charter cites."""
+        events = self.journal(reference.run_id).read_all(allow_incomplete_tail=True)
+        if 1 <= reference.sequence <= len(events):
+            event = events[reference.sequence - 1]
+            if event.kind is EventKind.RESEARCH_DISCOVERY and event.sequence == reference.sequence:
+                return event
+        raise ValueError("charter must cite a saved discovery entry from this project")
+
     def new_run(self) -> tuple[str, JsonlEventLog]:
         """Reserve a new private journal, with one writer per run."""
         self._directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -101,9 +122,11 @@ class ResearchRun:
         page_reader: PageReader,
         task: TaskSpec,
         previous: tuple[RunEvent, ...],
+        admission: CharterRevision | None,
     ) -> None:
         self.previous_events = previous
         self._task = task
+        self._admission = admission
         self._project = project
         self._search = search
         self._page_reader = page_reader
@@ -116,6 +139,11 @@ class ResearchRun:
         self._exhausted: str | None = None
         self._usage = BudgetUsage()
         self._spend = Decimal(0)
+
+    @property
+    def charter(self) -> Charter | None:
+        """Return the charter pinned to this run, if it is a research run."""
+        return self._admission.charter if self._admission is not None else None
 
     async def _execute(
         self, workflow: Callable[[Self], Awaitable[str]], resume_from: str | None
@@ -135,6 +163,7 @@ class ResearchRun:
                     "duration_seconds": budget.max_duration_seconds,
                 },
                 "resume_from": resume_from,
+                "charter_id": self._admission.id if self._admission is not None else None,
             },
         )
         deadline = asyncio.timeout(budget.max_duration_seconds)
@@ -142,7 +171,7 @@ class ResearchRun:
             async with deadline:
                 self._check_authority()
                 self._owner = asyncio.create_task(self._work(workflow))
-                watcher = asyncio.create_task(self._watch_stop(self._owner))
+                watcher = asyncio.create_task(self._watch_authority(self._owner))
                 try:
                     output = await self._owner
                 finally:
@@ -156,11 +185,12 @@ class ResearchRun:
             return self._finish(RunState.PAUSED, error="duration budget exhausted")
         except _BudgetExhausted as error:
             return self._finish(RunState.PAUSED, error=str(error))
-        except _ProjectStopped as error:
+        except _AuthorityRevoked as error:
             return self._finish(RunState.CANCELLED, error=str(error))
         except asyncio.CancelledError:
-            if self._project.stopped:
-                return self._finish(RunState.CANCELLED, error="project stopped")
+            revoked = self._revocation()
+            if revoked is not None:
+                return self._finish(RunState.CANCELLED, error=revoked)
             self._finish(RunState.CANCELLED, error="run cancelled")
             raise
         except Exception as error:
@@ -168,9 +198,9 @@ class ResearchRun:
         finally:
             await self._page_reader.stop()
 
-    async def _watch_stop(self, workflow: asyncio.Task[str]) -> None:
-        while not self._project.stopped:  # noqa: ASYNC110 - marker is shared across processes
-            await asyncio.sleep(_STOP_POLL_SECONDS)
+    async def _watch_authority(self, workflow: asyncio.Task[str]) -> None:
+        while self._revocation() is None:  # noqa: ASYNC110 - authority is shared across processes
+            await asyncio.sleep(_AUTHORITY_POLL_SECONDS)
         if not workflow.cancelling():
             workflow.cancel()
 
@@ -180,9 +210,22 @@ class ResearchRun:
         self._check_authority()
         return output
 
-    def _check_authority(self) -> None:
+    def _revocation(self) -> str | None:
         if self._project.stopped:
-            raise _ProjectStopped("project stopped")
+            return "project stopped"
+        if self._admission is not None:
+            try:
+                active = self._project.catalogue.active_id()
+            except (OSError, sqlite3.Error, ValueError):
+                return "charter approval unavailable"
+            if active != self._admission.id:
+                return "charter approval superseded"
+        return None
+
+    def _check_authority(self) -> None:
+        revoked = self._revocation()
+        if revoked is not None:
+            raise _AuthorityRevoked(revoked)
         if monotonic() - self._started >= self._task.budget.max_duration_seconds:
             self._pause("duration")
         if self._exhausted is not None:
@@ -196,10 +239,45 @@ class ResearchRun:
     def save_checkpoint(self, data: Mapping[str, JsonValue]) -> None:
         """Commit workflow progress that a fresh attempt can restore."""
         self._check_owner()
-        record = dict(data)
+        self._save_record(EventKind.RESEARCH_CHECKPOINT, dict(data))
+
+    def save_discovery(self, notes: DiscoveryNotes) -> DiscoveryRef:
+        """Commit a discovery entry that can be cited after a pause or restart."""
+        self._check_owner()
+        self._save_record(EventKind.RESEARCH_DISCOVERY, cast(dict[str, JsonValue], asdict(notes)))
+        return DiscoveryRef(self._run_id, self._sequence)
+
+    def submit_charter(
+        self,
+        charter: Charter,
+        discovery: DiscoveryRef,
+        *,
+        proposed_by: str,
+        revises: str | None = None,
+    ) -> str:
+        """Submit a proposal for operator review without granting any authority."""
+        self._check_owner()
+        self._project.discovery_event(discovery)
+        revision_id = self._project.catalogue.submit(
+            charter, discovery, proposed_by=proposed_by, run_id=self._run_id, revises=revises
+        )
+        self._emit(
+            EventKind.RESEARCH_CHARTER_PROPOSED,
+            {
+                "revision_id": revision_id,
+                "proposed_by": proposed_by,
+                "revises": revises,
+                "discovery": asdict(discovery),
+                "question": charter.question,
+                "source_hosts": list(charter.source_hosts),
+            },
+        )
+        return revision_id
+
+    def _save_record(self, kind: EventKind, record: dict[str, JsonValue]) -> None:
         if len(json.dumps(record, allow_nan=False).encode("utf-8")) > _MAX_CHECKPOINT_BYTES:
             raise ValueError("research checkpoint exceeds the byte limit")
-        self._emit(EventKind.RESEARCH_CHECKPOINT, {"data": record})
+        self._emit(kind, {"data": record})
 
     def _pause(self, resource: str) -> None:
         self._exhausted = f"{resource} budget exhausted"
@@ -302,18 +380,28 @@ class ResearchRun:
     async def read_page(self, url: str, *, link_query: str = "") -> PageSnapshot:
         """Read one page through the mediator and retain the sanitized snapshot."""
 
+        def check_source(target: str) -> None:
+            charter = self.charter
+            if charter is not None and public_https_url(target).host not in charter.source_hosts:
+                raise WebReadError("page host is outside the approved charter")
+
         def redirect(hop: Redirect) -> None:
             self._check_authority()
             self._emit(EventKind.RESEARCH_REDIRECT, asdict(hop))
+            check_source(hop.target_url)
+
+        async def read() -> PageSnapshot:
+            check_source(url)
+            return await self._page_reader.read(
+                url, link_query=link_query, byte_budget=self._web, on_redirect=redirect
+            )
 
         return await self._tool(
             "page-read",
             "page_reads",
             self._task.budget.max_page_reads,
             {"url": url[:600], "link_query": link_query[:600]},
-            lambda: self._page_reader.read(
-                url, link_query=link_query, byte_budget=self._web, on_redirect=redirect
-            ),
+            read,
             lambda page: {
                 "snapshot": {
                     **asdict(page),
@@ -380,7 +468,38 @@ class ResearchSupervisor:
         *,
         resume_from: str | None = None,
     ) -> RunResult:
-        """Run a workflow, optionally giving it the journal of a paused attempt."""
+        """Run a discovery workflow with a budget set by the trusted caller."""
+        return await self._run(task, workflow, resume_from, None)
+
+    async def run_research(
+        self,
+        charter_id: str,
+        task_id: str,
+        workflow: Callable[[ResearchRun], Awaitable[str]],
+        *,
+        resume_from: str | None = None,
+    ) -> RunResult:
+        """Start a task under the current approval, using its exact run budget."""
+        admission = next(
+            (
+                revision
+                for revision in reversed(self._project.catalogue.history())
+                if revision.decision is AdmissionDecision.APPROVE
+            ),
+            None,
+        )
+        if admission is None or admission.id != charter_id:
+            raise ValueError("research requires the current operator-approved charter")
+        task = TaskSpec(task_id, admission.charter.question, admission.charter.budget)
+        return await self._run(task, workflow, resume_from, admission)
+
+    async def _run(
+        self,
+        task: TaskSpec,
+        workflow: Callable[[ResearchRun], Awaitable[str]],
+        resume_from: str | None,
+        admission: CharterRevision | None,
+    ) -> RunResult:
         previous: tuple[RunEvent, ...] = ()
         if resume_from is not None:
             previous = self._project.journal(resume_from).read_all()
@@ -389,10 +508,14 @@ class ResearchSupervisor:
                 or previous[-1].kind is not EventKind.RUN_FINISHED
                 or previous[-1].state is not RunState.PAUSED
                 or previous[-1].task_id != task.task_id
+                or previous[0].payload.get("charter_id")
+                != (admission.id if admission is not None else None)
             ):
                 raise ValueError("resume requires a paused run for the same task")
 
-        run = ResearchRun(self._project, self._search, self._page_reader_factory(), task, previous)
+        run = ResearchRun(
+            self._project, self._search, self._page_reader_factory(), task, previous, admission
+        )
         return await run._execute(workflow, resume_from)  # pyright: ignore[reportPrivateUsage]
 
 

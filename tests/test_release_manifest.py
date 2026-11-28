@@ -42,6 +42,7 @@ def test_manifest_binds_every_required_input_and_verifies() -> None:
     assert set(components) == {
         "supervisor",
         "research_supervisor",
+        "charter_catalogue",
         "page_reader",
         "executable_policy",
         "audit_writer",
@@ -204,6 +205,7 @@ def test_manifest_schema_declares_closed_required_contract() -> None:
     assert set(schema["properties"]["trusted_core"]["required"]) == {
         "supervisor",
         "research_supervisor",
+        "charter_catalogue",
         "page_reader",
         "executable_policy",
         "audit_writer",
@@ -232,6 +234,7 @@ def test_browser_context_digest_tracks_nested_src_files_and_ignores_caches(
         "src/ubc_node/artifacts/quarantine.py",
         "src/ubc_node/research/public_web.py",
         "src/ubc_node/research/supervisor.py",
+        "src/ubc_node/research/catalogue.py",
         "src/ubc_node/research/page_reader.py",
         "src/ubc_node/py.typed",
     ):

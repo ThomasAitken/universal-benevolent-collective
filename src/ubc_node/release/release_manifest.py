@@ -20,6 +20,10 @@ _CORE_COMPONENTS: Mapping[str, tuple[str, str]] = {
         "src/ubc_node/research/supervisor.py",
         "ubc_node.research.supervisor:ResearchSupervisor",
     ),
+    "charter_catalogue": (
+        "src/ubc_node/research/catalogue.py",
+        "ubc_node.research.catalogue:CharterCatalogue",
+    ),
     "page_reader": (
         "src/ubc_node/research/page_reader.py",
         "ubc_node.research.page_reader:PageReader",

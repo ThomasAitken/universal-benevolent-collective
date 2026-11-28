@@ -122,6 +122,8 @@ class EventKind(StrEnum):
     RESEARCH_TOOL_FINISHED = "research_tool_finished"
     RESEARCH_REDIRECT = "research_redirect"
     RESEARCH_CHECKPOINT = "research_checkpoint"
+    RESEARCH_DISCOVERY = "research_discovery"
+    RESEARCH_CHARTER_PROPOSED = "research_charter_proposed"
 
 
 @dataclass(frozen=True, slots=True)

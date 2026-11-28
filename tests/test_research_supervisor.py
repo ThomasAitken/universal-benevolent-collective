@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from tests.test_public_web import OK, URL, NetworkFixture, Wire, redirect
+from tests.test_public_web import OK, PUBLIC_IP, URL, NetworkFixture, Wire, redirect
 from ubc_node.browser.isolation.isolated_browser import PodmanBrowserRuntime
 from ubc_node.browser.isolation.snapshot import SnapshotContent, SnapshotLink
 from ubc_node.cli import run as cli
@@ -22,6 +22,14 @@ from ubc_node.core.contracts import (
     RunBudget,
     RunState,
     TaskSpec,
+)
+from ubc_node.research.catalogue import (
+    AdmissionDecision,
+    CandidateSource,
+    Charter,
+    CharterCatalogue,
+    DiscoveryNotes,
+    DiscoveryRef,
 )
 from ubc_node.research.page_reader import PageHTTPError, PageReader
 from ubc_node.research.public_web import FixtureSearch, PublicWebFetcher, SearchHit, WebReadError
@@ -517,3 +525,287 @@ async def test_invalid_page_url_is_audited_and_counted(tmp_path: Path, browser: 
     assert events[2].kind is EventKind.RESEARCH_TOOL_FINISHED
     assert events[2].payload["outcome"] == "error"
     assert events[2].payload["error"] == "WebReadError"
+
+
+_CHARTER = Charter(
+    programme_objective="Understand how the electricity market is changing",
+    question="When do negative wholesale prices cluster?",
+    motivation="Help readers compare regions and periods.",
+    source_criteria="Public market operator data with documented reuse terms.",
+    source_hosts=("source.example",),
+    methods=("Compare time-of-day frequency by region.",),
+    alternatives=("Describe a single region if coverage is sparse.",),
+    completion_criteria=("Produce a table with intervals and denominators.",),
+    risks=("Missing intervals can bias frequency estimates.",),
+    budget=RunBudget(max_page_reads=3, max_search_queries=1),
+)
+_NOTES = DiscoveryNotes(
+    (_CHARTER.question,),
+    (CandidateSource(URL, "Monthly tables located.", "Reuse terms pending review."),),
+    "Check interval completeness before comparing regions.",
+)
+_DISCOVERY_TASK = TaskSpec("task", "Explore the market", RunBudget(max_search_queries=1))
+
+
+async def test_operator_reviews_persisted_discovery_and_exact_revision(
+    tmp_path: Path, browser: Mock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = tmp_path / "project"
+    project = ResearchProject(directory)
+    control = supervisor(project, browser)
+    command = ["research-charter", str(directory)]
+    assert cli([*command, "show"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert project.catalogue.active_id() is None
+    assert (
+        cli([*command, "decide", "missing", "approve", "--operator", "owner", "--reason", "No"])
+        == 1
+    )
+    assert "pending charter revision" in capsys.readouterr().err
+    assert not directory.exists()
+
+    async def discover(run: ResearchRun) -> str:
+        assert run.charter is None
+        assert (await run.search("prices"))[0].url == URL
+        reference = run.save_discovery(_NOTES)
+        for invalid_sequence in (0, 1):
+            with pytest.raises(ValueError, match="saved discovery entry"):
+                run.submit_charter(
+                    _CHARTER, replace(reference, sequence=invalid_sequence), proposed_by="agent-1"
+                )
+        await run.search("prices")
+        pytest.fail("discovery should pause after its budget")
+
+    paused = await control.run(_DISCOVERY_TASK, discover)
+    assert paused.state is RunState.PAUSED
+
+    async def submit(run: ResearchRun) -> str:
+        event = next(e for e in run.previous_events if e.kind is EventKind.RESEARCH_DISCOVERY)
+        reference = DiscoveryRef(event.run_id, event.sequence)
+        revision = run.submit_charter(_CHARTER, reference, proposed_by="agent-1")
+        with pytest.raises(ValueError, match="already awaiting"):
+            run.submit_charter(_CHARTER, reference, proposed_by="agent-1")
+        return revision
+
+    proposed = await supervisor(ResearchProject(directory), browser).run(
+        _DISCOVERY_TASK, submit, resume_from=paused.run_id
+    )
+    revision_id = proposed.output
+    assert revision_id is not None
+    proposal_events = [
+        e for e in project.activity() if e.kind is EventKind.RESEARCH_CHARTER_PROPOSED
+    ]
+    assert len(proposal_events) == 1
+    assert proposal_events[0].payload["revision_id"] == revision_id
+    assert proposal_events[0].payload["proposed_by"] == "agent-1"
+    assert proposal_events[0].payload["revises"] is None
+    assert proposal_events[0].payload["source_hosts"] == ["source.example"]
+    with pytest.raises(ValueError, match="operator-approved"):
+        await control.run_research(revision_id, "task", submit)
+    assert cli([*command, "show"]) == 0
+    entry = json.loads(capsys.readouterr().out)[0]
+    assert entry["revision"]["decision"] is None
+    assert entry["revision"]["proposed_by"] == "agent-1"
+    assert entry["discovery"]["run_id"] == paused.run_id
+    assert (
+        entry["discovery"]["payload"]["data"]["candidates"][0]["rights"]
+        == _NOTES.candidates[0].rights
+    )
+
+    def decide(target: str, decision: str) -> int:
+        return cli(
+            [*command, "decide", target, decision, "--operator", "owner", "--reason", "Reviewed"]
+        )
+
+    assert decide(revision_id, "return_for_revision") == 0
+    assert decide(revision_id, "approve") == 1
+    with pytest.raises(ValueError, match="operator-approved"):
+        await control.run_research(revision_id, "task", submit)
+
+    async def revise(run: ResearchRun) -> str:
+        reference = project.catalogue.history()[0].discovery
+        with pytest.raises(ValueError, match="latest decided charter"):
+            run.submit_charter(_CHARTER, reference, proposed_by="agent-1")
+        return run.submit_charter(_CHARTER, reference, proposed_by="agent-1", revises=revision_id)
+
+    revised = await control.run(_DISCOVERY_TASK, revise)
+    assert revised.output is not None
+    assert decide(revised.output, "decline") == 0
+    with pytest.raises(ValueError, match="operator-approved"):
+        await control.run_research(revised.output, "task", submit)
+    assert [entry.decision for entry in project.catalogue.history()] == [
+        AdmissionDecision.RETURN_FOR_REVISION,
+        AdmissionDecision.DECLINE,
+    ]
+    assert project.catalogue.active_id() is None
+    project.stop()
+    assert decide(revised.output, "approve") == 1
+    assert "project is stopped" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="project is stopped"):
+        project.catalogue.decide(
+            revised.output, AdmissionDecision.APPROVE, operator="owner", reason="Reviewed"
+        )
+
+
+async def test_approved_scope_applies_to_initial_urls_redirects_and_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, browser: Mock
+) -> None:
+    project = ResearchProject(tmp_path)
+    control = supervisor(project, browser)
+    net = NetworkFixture(monkeypatch)
+    net.answers *= 2
+    net.outcomes = [Wire(OK), redirect("https://outside.example/data")]
+
+    async def initial(run: ResearchRun) -> str:
+        return run.submit_charter(_CHARTER, run.save_discovery(_NOTES), proposed_by="agent-1")
+
+    proposed = await control.run(_DISCOVERY_TASK, initial)
+    revision_id = proposed.output
+    assert revision_id is not None
+    project.catalogue.decide(revision_id, AdmissionDecision.APPROVE, operator="owner", reason="OK")
+
+    async def research(run: ResearchRun) -> str:
+        assert run.charter == _CHARTER
+        assert (await run.read_page(URL)).text == "Evidence"
+        with pytest.raises(WebReadError, match="outside the approved charter"):
+            await run.read_page("https://source.example.outside.example/")
+        with pytest.raises(WebReadError, match="outside the approved charter"):
+            await run.read_page(URL)
+        run.save_checkpoint({"next": "inspect citations"})
+        await run.read_page(URL)
+        pytest.fail("the approved page-read limit should pause the task")
+
+    paused = await control.run_research(revision_id, "task", research)
+    assert paused.state is RunState.PAUSED and paused.error == "page-read budget exhausted"
+    assert net.dns_calls == [("source.example.", 443)] * 2
+    events = project.journal(paused.run_id).read_all()
+    assert events[0].payload["charter_id"] == revision_id
+    assert any(e.payload.get("target_url") == "https://outside.example/data" for e in events)
+    with pytest.raises(ValueError, match="paused run for the same task"):
+        await control.run(_DISCOVERY_TASK, initial, resume_from=paused.run_id)
+
+    async def resume(run: ResearchRun) -> str:
+        assert run.previous_events[-2].payload["data"] == {"next": "inspect citations"}
+        return "Reviewed"
+
+    result = await control.run_research(revision_id, "task", resume, resume_from=paused.run_id)
+    assert result.state is RunState.COMPLETED
+
+
+async def test_expansion_requires_approval_and_supersedes_in_flight_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, browser: Mock
+) -> None:
+    project = ResearchProject(tmp_path)
+    control = supervisor(project, browser)
+    net = NetworkFixture(monkeypatch)
+    net.outcomes = [Wire(OK), Wire(OK)]
+    rendering = asyncio.Event()
+
+    async def stall_render(*_args: object, **_kwargs: object) -> None:
+        rendering.set()
+        await asyncio.Future[None]()
+
+    browser.render_snapshot.side_effect = stall_render
+
+    async def initial(run: ResearchRun) -> str:
+        return run.submit_charter(_CHARTER, run.save_discovery(_NOTES), proposed_by="agent-1")
+
+    initial_result = await control.run(_DISCOVERY_TASK, initial)
+    revision_id = initial_result.output
+    assert revision_id is not None
+    project.catalogue.decide(revision_id, AdmissionDecision.APPROVE, operator="owner", reason="OK")
+
+    async def expand(run: ResearchRun) -> str:
+        expansion_notes = DiscoveryNotes(
+            (_CHARTER.question,),
+            (CandidateSource("https://other.example/", "Secondary series found.", "Public."),),
+            "Need secondary host to cross-check intervals.",
+        )
+        reference = run.save_discovery(expansion_notes)
+        widened = replace(_CHARTER, source_hosts=("source.example", "other.example"))
+        return run.submit_charter(widened, reference, proposed_by="agent-1", revises=revision_id)
+
+    expansion = await control.run_research(revision_id, "expand", expand)
+    expansion_id = expansion.output
+    assert expansion_id is not None
+    assert project.catalogue.history()[-1].discovery.run_id == expansion.run_id
+    with pytest.raises(ValueError, match="operator-approved"):
+        await control.run_research(expansion_id, "task", initial)
+
+    async def read(run: ResearchRun) -> str:
+        with pytest.raises(WebReadError, match="outside the approved charter"):
+            await run.read_page("https://other.example/")
+        await run.read_page(URL)
+        pytest.fail("the previous approval should be revoked during rendering")
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        pending = group.create_task(control.run_research(revision_id, "task", read))
+        await rendering.wait()
+        reopened = ResearchProject(tmp_path)
+        reopened.catalogue.decide(
+            expansion_id, AdmissionDecision.APPROVE, operator="owner", reason="Review complete"
+        )
+    assert pending.result().state is RunState.CANCELLED
+    assert pending.result().error == "charter approval superseded"
+    browser.revoke.assert_awaited_once()
+    with pytest.raises(ValueError, match="operator-approved"):
+        await control.run_research(revision_id, "task", read)
+
+    async def use_expansion(run: ResearchRun) -> str:
+        return (await run.read_page("https://other.example/")).text
+
+    net.answers = [[PUBLIC_IP]]
+    browser.render_snapshot.side_effect = None
+    result = await control.run_research(expansion_id, "task", use_expansion)
+    assert result.state is RunState.COMPLETED and result.output == "Evidence"
+    assert net.dns_calls == [("source.example.", 443), ("other.example.", 443)]
+
+
+def test_charter_and_discovery_validation(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="explanatory text"):
+        replace(_CHARTER, motivation="")
+    with pytest.raises(ValueError, match="at most 24"):
+        replace(_NOTES, questions=("What changed?",) * 25)
+    with pytest.raises(ValueError, match="at most 24"):
+        replace(_NOTES, candidates=_NOTES.candidates * 25)
+    with pytest.raises(ValueError, match="exact canonical"):
+        replace(_CHARTER, source_hosts=("source.example/path",))
+    project = ResearchProject(tmp_path)
+    (tmp_path / "charters.sqlite3").touch()
+    assert project.catalogue.history() == ()
+    assert project.catalogue.active_id() is None
+    symlink = tmp_path / "link"
+    symlink.symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="private operator-owned directory"):
+        CharterCatalogue(symlink).history()
+    tmp_path.chmod(0o755)
+    with pytest.raises(ValueError, match="private operator-owned directory"):
+        project.catalogue.history()
+
+
+async def test_in_flight_research_is_cancelled_if_approval_cannot_be_read(
+    tmp_path: Path, browser: Mock
+) -> None:
+    project = ResearchProject(tmp_path)
+    control = supervisor(project, browser)
+
+    async def initial(run: ResearchRun) -> str:
+        return run.submit_charter(_CHARTER, run.save_discovery(_NOTES), proposed_by="agent-1")
+
+    proposed = await control.run(_DISCOVERY_TASK, initial)
+    revision_id = proposed.output
+    assert revision_id is not None
+    project.catalogue.decide(revision_id, AdmissionDecision.APPROVE, operator="owner", reason="OK")
+    started = asyncio.Event()
+
+    async def waiting(_run: ResearchRun) -> str:
+        started.set()
+        await asyncio.Future[None]()
+        pytest.fail("unverifiable authority should cancel the workflow")
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        running = group.create_task(control.run_research(revision_id, "task", waiting))
+        await started.wait()
+        (tmp_path / "charters.sqlite3").write_bytes(b"unreadable SQLite database")
+    assert running.result().state is RunState.CANCELLED
+    assert running.result().error == "charter approval unavailable"

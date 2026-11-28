@@ -195,15 +195,39 @@ security and integration boundaries.
 ### Operating the research supervisor
 
 The mediated research supervisor provides search, page snapshots, model-call
-accounting, and checkpoints to a trusted Python workflow. Charter admission
-and the agent loop build on this interface in commits 4 and 5. The existing
+accounting, checkpoints, and charter admission to a trusted Python workflow.
+The discovery agent loop builds on this interface in commit 5. The existing
 `ubc research` command continues to run the fixed-source pilot.
 
 Create a `ResearchProject` with a private project directory under `.ubc/`.
 Give a `ResearchSupervisor` that project, a search provider, and a factory
-that creates a fresh `PageReader` for each run. Each workflow receives a
-`ResearchRun` with `search`, `read_page`, `propose`, and `save_checkpoint`.
-The trusted workflow supplies the `TaskSpec` and its `RunBudget`.
+that creates a fresh `PageReader` for each run. The trusted workflow supplies
+a `TaskSpec` and its `RunBudget` to `ResearchSupervisor.run` for discovery.
+That workflow can search and read eligible public pages, save shortlisted
+questions and source assessments with `save_discovery`, and cite a saved
+entry with `submit_charter`. Each entry stays in its run journal alongside
+searches, snapshots, and retrieval failures. Proposals pin the cited run and
+event sequence along with the author, scope, and budget.
+
+```sh
+uv run ubc research-charter .ubc/nem show
+uv run ubc research-charter .ubc/nem decide REVISION approve \
+  --operator OPERATOR --reason "Reviewed the question, source scope, and budget"
+```
+
+Use `return_for_revision` to request changes or `decline` to reject a
+proposal. Each new proposal cites the preceding decided revision. A pending
+or declined amendment leaves the prior approval in effect. Approving a
+replacement cancels runs pinned to the previous approval and preserves
+their journals.
+
+Start a chartered task with `ResearchSupervisor.run_research`, passing the
+active revision ID and the task ID. That entry point uses the approved
+question and per-run budget. It restricts page reads and redirect targets to
+the charter's exact HTTPS hosts. Search hits remain leads for discovery.
+The charter also records qualitative source criteria, methods, alternatives,
+completion criteria, and risks for review. Acquisition and analysis
+capabilities arrive in commits 6 and 7.
 
 ```sh
 uv run ubc research-activity .ubc/nem --follow
@@ -229,7 +253,8 @@ upper bound and on the provider for usage reporting.
 
 A budget pause records the reason and leaves prior evidence and checkpoints
 in the journal. Pass its run ID as `resume_from` to start a fresh bounded
-attempt for the same task. The workflow can restore progress from
+attempt for the same task and charter revision, or for the same discovery
+task. The workflow can restore progress from
 `previous_events` and chooses its next action. A project stop revokes all
 attempts sharing the project directory, including future ones. Active tools
 are cancelled and their snapshot sessions retired. The operator can inspect
