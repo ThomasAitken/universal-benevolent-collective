@@ -20,6 +20,7 @@ from ubc_node.core.contracts import (
     BudgetUsage,
     EventKind,
     JsonValue,
+    ModelUsage,
     RunEvent,
     RunResult,
     RunState,
@@ -241,6 +242,11 @@ class ResearchRun:
         self._check_owner()
         self._save_record(EventKind.RESEARCH_CHECKPOINT, dict(data))
 
+    def events(self) -> tuple[RunEvent, ...]:
+        """Read the committed trail for this attempt and its paused predecessors."""
+        self._check_owner()
+        return self.previous_events + self._journal.read_all()
+
     def save_discovery(self, notes: DiscoveryNotes) -> DiscoveryRef:
         """Commit a discovery entry that can be cited after a pause or restart."""
         self._check_owner()
@@ -415,13 +421,29 @@ class ResearchRun:
         self, invoke: Callable[[], Awaitable[ActionProposal]], *, max_cost_usd: float
     ) -> ActionProposal:
         """Run one model call with a cost ceiling derived by the trusted adapter."""
+        return await self.model_call(
+            invoke,
+            max_cost_usd=max_cost_usd,
+            usage_of=lambda proposal: proposal.usage,
+            label_of=lambda proposal: proposal.kind.value,
+        )
+
+    async def model_call[T](
+        self,
+        invoke: Callable[[], Awaitable[T]],
+        *,
+        max_cost_usd: float,
+        usage_of: Callable[[T], ModelUsage | None],
+        label_of: Callable[[T], str],
+    ) -> T:
+        """Account for a model response before the workflow can act on it."""
         if not math.isfinite(max_cost_usd) or max_cost_usd < 0:
             raise ValueError("model cost ceiling must be finite and non-negative")
         old_cost = self._spend
         ceiling = Decimal(str(max_cost_usd))
 
-        def record(proposal: ActionProposal) -> Mapping[str, JsonValue]:
-            usage = proposal.usage
+        def record(response: T) -> Mapping[str, JsonValue]:
+            usage = usage_of(response)
             if usage is not None:
                 self._usage = replace(
                     self._usage,
@@ -435,7 +457,7 @@ class ResearchRun:
                     self._exhausted = "cost budget exhausted"
                 elif self._usage.total_tokens > self._task.budget.max_tokens:
                     self._exhausted = "token budget exhausted"
-            return {"proposal_kind": proposal.kind.value}
+            return {"proposal_kind": label_of(response)}
 
         return await self._tool(
             "model-call",
@@ -500,11 +522,15 @@ class ResearchSupervisor:
         resume_from: str | None,
         admission: CharterRevision | None,
     ) -> RunResult:
-        previous: tuple[RunEvent, ...] = ()
-        if resume_from is not None:
-            previous = self._project.journal(resume_from).read_all()
+        attempts: list[tuple[RunEvent, ...]] = []
+        visited: set[str] = set()
+        ancestor = resume_from
+        while ancestor is not None:
+            run_id = UUID(ancestor).hex
+            previous = self._project.journal(run_id).read_all()
             if (
-                not previous
+                run_id in visited
+                or not previous
                 or previous[-1].kind is not EventKind.RUN_FINISHED
                 or previous[-1].state is not RunState.PAUSED
                 or previous[-1].task_id != task.task_id
@@ -512,9 +538,18 @@ class ResearchSupervisor:
                 != (admission.id if admission is not None else None)
             ):
                 raise ValueError("resume requires a paused run for the same task")
+            visited.add(run_id)
+            attempts.append(previous)
+            parent = previous[0].payload.get("resume_from")
+            ancestor = parent if isinstance(parent, str) else None
 
         run = ResearchRun(
-            self._project, self._search, self._page_reader_factory(), task, previous, admission
+            self._project,
+            self._search,
+            self._page_reader_factory(),
+            task,
+            tuple(event for attempt in reversed(attempts) for event in attempt),
+            admission,
         )
         return await run._execute(workflow, resume_from)  # pyright: ignore[reportPrivateUsage]
 

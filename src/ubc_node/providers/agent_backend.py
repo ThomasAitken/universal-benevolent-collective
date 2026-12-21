@@ -103,6 +103,17 @@ class ModelResponse:
         if self.total_tokens < 0:
             raise ValueError("total_tokens must not be negative")
 
+    def usage(self, pricing: ModelPricing) -> ModelUsage:
+        """Convert provider token counts to supervisor accounting."""
+        return ModelUsage(
+            input_tokens=self.input_tokens,
+            output_tokens=self.output_tokens,
+            total_tokens=self.total_tokens,
+            estimated_cost_usd=pricing.estimate_cost_usd(
+                input_tokens=self.input_tokens, output_tokens=self.output_tokens
+            ),
+        )
+
 
 class StructuredModelProvider(Protocol):
     """Minimal provider boundary for models that return structured JSON text."""
@@ -449,13 +460,4 @@ class StructuredAgentBackend:
         )
         response = await self._provider.generate_proposal(request)
         active_pricing = self._pricing or self._provider.pricing
-        usage = ModelUsage(
-            input_tokens=response.input_tokens,
-            output_tokens=response.output_tokens,
-            total_tokens=response.total_tokens,
-            estimated_cost_usd=active_pricing.estimate_cost_usd(
-                input_tokens=response.input_tokens,
-                output_tokens=response.output_tokens,
-            ),
-        )
-        return parse_action_proposal(response.text, usage)
+        return parse_action_proposal(response.text, response.usage(active_pricing))

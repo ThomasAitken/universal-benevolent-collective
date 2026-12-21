@@ -1,7 +1,7 @@
 {
   "browser_image": {
-    "build_context_sha256": "sha256:187bc49ea015ff804dd62b665d1be5b15c8c9385d844df1b13228fec38c52a55",
-    "digest": "sha256:9f86a4ebb84ceaf2564ac3014447a10222d5c9f0e9f972f982789fc3b3cace19",
+    "build_context_sha256": "sha256:c54a09fb78ed1465df8a15eb8ccb4475399eaaffdb7e739f3befe9ef81fe5614",
+    "digest": "sha256:5f5da8836113612b418120733205e537b20cedd8413fee45c90bdc84599213af",
     "reference": "localhost/ubc-browser"
   },
   "constitution": {
@@ -17,7 +17,7 @@
     "backend": "linux-rootful-podman-service",
     "contract_version": 2
   },
-  "release_id": "0.1.0-linux-research-charters",
+  "release_id": "0.1.0-linux-research-discovery",
   "schema_version": 1,
   "trusted_core": {
     "audit_writer": {
@@ -63,7 +63,7 @@
     "research_supervisor": {
       "entrypoint": "ubc_node.research.supervisor:ResearchSupervisor",
       "path": "src/ubc_node/research/supervisor.py",
-      "sha256": "sha256:418ab3f9fc3b674c8b5ff0185e8c923480b1831ee1665e36b5409704c28f889a"
+      "sha256": "sha256:ad95437519cfef7348f1f1b6e7157fb9f1c8d96405672340558152d77cc8b89d"
     },
     "supervisor": {
       "entrypoint": "ubc_node.core.supervisor:RunSupervisor",

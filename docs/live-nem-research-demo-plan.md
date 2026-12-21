@@ -196,18 +196,69 @@ security and integration boundaries.
 
 The mediated research supervisor provides search, page snapshots, model-call
 accounting, checkpoints, and charter admission to a trusted Python workflow.
-The discovery agent loop builds on this interface in commit 5. The existing
-`ubc research` command continues to run the fixed-source pilot.
+Use `ubc_node.research.discovery.run_discovery` for agent-led discovery.
+The existing `ubc research` command continues to run the fixed-source pilot.
 
 Create a `ResearchProject` with a private project directory under `.ubc/`.
 Give a `ResearchSupervisor` that project, a search provider, and a factory
-that creates a fresh `PageReader` for each run. The trusted workflow supplies
-a `TaskSpec` and its `RunBudget` to `ResearchSupervisor.run` for discovery.
-That workflow can search and read eligible public pages, save shortlisted
-questions and source assessments with `save_discovery`, and cite a saved
-entry with `submit_charter`. Each entry stays in its run journal alongside
-searches, snapshots, and retrieval failures. Proposals pin the cited run and
-event sequence along with the author, scope, and budget.
+that creates a fresh `PageReader` for each run. The discovery loop accepts a
+structured model provider and an operator-set `RunBudget`. It can inspect an
+optional inventory of public `ExistingWork` entries supplied by the operator.
+It also searches and reads eligible public pages and saves shortlisted
+questions and source assessments. Before submitting, the agent has to gather
+evidence and record the exact question in its latest notes. Proposals pin the
+notes' run and event sequence along with the configured author, scope, and
+proposed budget. Each run journal retains searches, snapshots and access
+failures. On a budget pause, use the run ID as `resume_from` with the same
+task ID and seed to give a fresh attempt access to the recorded trail.
+
+For a live-model smoke check on the configured Linux node, set
+`UBC_DISCOVERY_MANIFEST` to the manifest that matches the installed launcher,
+`BRAVE_SEARCH_API_KEY` and `OPENAI_API_KEY` to the configured credentials,
+and `UBC_MODEL_INPUT_TOKEN_LIMIT` to the selected model's input ceiling for
+cost reservation. Supply input and output prices in USD per million tokens as
+`UBC_MODEL_INPUT_PRICE` and `UBC_MODEL_OUTPUT_PRICE`. Use the seed above for the
+NEM run or an empty `UBC_DISCOVERY_SEED` for open-ended discovery.
+
+```sh
+uv run python - <<'PY'
+import asyncio
+import os
+from pathlib import Path
+
+from ubc_node.browser.isolation.isolated_browser import PodmanBrowserRuntime
+from ubc_node.providers.agent_backend import ModelPricing
+from ubc_node.providers.openai_backend import OpenAIModelProvider, OpenAIProviderConfig
+from ubc_node.research.discovery import run_discovery
+from ubc_node.research.page_reader import PageReader
+from ubc_node.research.public_web import BraveSearch, PublicWebFetcher
+from ubc_node.research.supervisor import ResearchProject, ResearchSupervisor
+
+async def main():
+    runtime = PodmanBrowserRuntime(Path.cwd(), Path(os.environ["UBC_DISCOVERY_MANIFEST"]))
+    project = ResearchProject(Path(".ubc/nem"))
+    supervisor = ResearchSupervisor(
+        project,
+        BraveSearch(os.environ["BRAVE_SEARCH_API_KEY"]),
+        lambda: PageReader(PublicWebFetcher(), runtime),
+    )
+    pricing = ModelPricing(
+        float(os.environ["UBC_MODEL_INPUT_PRICE"]),
+        float(os.environ["UBC_MODEL_OUTPUT_PRICE"]),
+    )
+    config = OpenAIProviderConfig.from_env(pricing=pricing)
+    async with OpenAIModelProvider(config) as provider:
+        result = await run_discovery(
+            supervisor, provider, task_id="discovery", agent_id="discovery-agent",
+            seed=os.environ.get("UBC_DISCOVERY_SEED", ""),
+            max_input_tokens=int(os.environ["UBC_MODEL_INPUT_TOKEN_LIMIT"]),
+            max_output_tokens=config.max_output_tokens,
+        )
+    print(result)
+
+asyncio.run(main())
+PY
+```
 
 ```sh
 uv run ubc research-charter .ubc/nem show
@@ -216,7 +267,8 @@ uv run ubc research-charter .ubc/nem decide REVISION approve \
 ```
 
 Use `return_for_revision` to request changes or `decline` to reject a
-proposal. Each new proposal cites the preceding decided revision. A pending
+proposal. Pass the preceding decided revision as `revises` to give the
+agent the operator's feedback and record which charter it revises. A pending
 or declined amendment leaves the prior approval in effect. Approving a
 replacement cancels runs pinned to the previous approval and preserves
 their journals.
