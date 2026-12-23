@@ -22,6 +22,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install uv and Python
@@ -44,6 +45,33 @@ jobs:
 
       - name: Test
         run: uv run pytest
+
+      - name: Check browser image digest updated with build context
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          MANIFEST: release/trusted-core-manifest.json
+        run: |
+          if [ -z "$BASE_SHA" ] || [[ "$BASE_SHA" =~ ^0+$ ]]; then
+            echo "No base commit to compare against; skipping."
+            exit 0
+          fi
+
+          if ! base_manifest=$(git show "${BASE_SHA}:${MANIFEST}" 2>/dev/null); then
+            echo "Manifest not present at ${BASE_SHA}; skipping."
+            exit 0
+          fi
+
+          read -r old_context old_digest < <(
+            jq -r '.browser_image | "\(.build_context_sha256) \(.digest)"' <<< "$base_manifest"
+          )
+          read -r new_context new_digest image_ref < <(
+            jq -r '.browser_image | "\(.build_context_sha256) \(.digest) \(.reference)"' "$MANIFEST"
+          )
+
+          if [ "$old_context" != "$new_context" ] && [ "$old_digest" = "$new_digest" ]; then
+            echo "::error::browser_image.build_context_sha256 changed without updating browser_image.digest (${new_digest}). Rebuild ${image_ref} and regenerate ${MANIFEST}."
+            exit 1
+          fi
 
       - name: Build distributions
         run: uv build

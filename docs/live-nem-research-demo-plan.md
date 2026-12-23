@@ -205,10 +205,12 @@ that creates a fresh `PageReader` for each run. The discovery loop accepts a
 structured model provider and an operator-set `RunBudget`. It can inspect an
 optional inventory of public `ExistingWork` entries supplied by the operator.
 It also searches and reads eligible public pages and saves shortlisted
-questions and source assessments. Before submitting, the agent has to gather
-evidence and record the exact question in its latest notes. Proposals pin the
-notes' run and event sequence along with the configured author, scope, and
-proposed budget. Each run journal retains searches, snapshots and access
+questions and source assessments. After gathering evidence, the agent selects
+a numbered question from its latest saved notes. The runtime copies its exact
+wording into the charter and pins the notes' run and event sequence. If the
+question changes, the agent saves it in a new entry before selecting it.
+Proposals also record the configured author, scope, and proposed budget.
+Each run journal retains searches, snapshots and access
 failures. On a budget pause, use the run ID as `resume_from` with the same
 task ID and seed to give a fresh attempt access to the recorded trail.
 

@@ -1,7 +1,7 @@
 {
   "browser_image": {
-    "build_context_sha256": "sha256:c54a09fb78ed1465df8a15eb8ccb4475399eaaffdb7e739f3befe9ef81fe5614",
-    "digest": "sha256:5f5da8836113612b418120733205e537b20cedd8413fee45c90bdc84599213af",
+    "build_context_sha256": "sha256:821d895bec3e99cedef7195c4a2ba9efcc7ab5f121973683fec634775f2ea54d",
+    "digest": "sha256:3fa48e20a86028540ee00513a678686eb8ad5129cad976abc8c0d8e944e3fee2",
     "reference": "localhost/ubc-browser"
   },
   "constitution": {
@@ -17,7 +17,7 @@
     "backend": "linux-rootful-podman-service",
     "contract_version": 2
   },
-  "release_id": "0.1.0-linux-research-discovery",
+  "release_id": "0.1.0-linux-discovery-retry",
   "schema_version": 1,
   "trusted_core": {
     "audit_writer": {
@@ -33,7 +33,7 @@
     "charter_catalogue": {
       "entrypoint": "ubc_node.research.catalogue:CharterCatalogue",
       "path": "src/ubc_node/research/catalogue.py",
-      "sha256": "sha256:3cca27a464890ea80d71d9e83151f5ffcea07a3ebbec7df42c27c428e5cb1106"
+      "sha256": "sha256:d6514bfd9f75c9b423ef652f8d88ec2e796af861ca970ea6563dd7107269b9c5"
     },
     "download_quarantine": {
       "entrypoint": "ubc_node.artifacts.quarantine:DownloadQuarantine",

@@ -21,6 +21,7 @@ from ubc_node.research.public_web import FixtureSearch, PublicWebFetcher, Search
 from ubc_node.research.supervisor import ResearchProject, ResearchSupervisor
 
 _QUESTION = "How often do negative prices occur?"
+_FOLLOWUP = "Where do negative prices occur most often, and when?"
 _NOTES: dict[str, JsonValue] = {
     "questions": [_QUESTION],
     "candidates": [{"url": URL, "feasibility": "Open directory", "rights": "Check terms"}],
@@ -28,7 +29,7 @@ _NOTES: dict[str, JsonValue] = {
 }
 _CHARTER: dict[str, JsonValue] = {
     "programme_objective": "Explain changes in the power market.",
-    "question": _QUESTION,
+    "question_number": 1,
     "motivation": "Characterize the frequency before investigating causes.",
     "source_criteria": "Public reports with a documented sampling interval",
     "source_hosts": ["example.com"],
@@ -144,6 +145,7 @@ async def test_discovery_uses_public_tools_and_submits_for_admission(
     (revision,) = project.catalogue.history()
     assert revision.id == result.output
     assert revision.proposed_by == "researcher"
+    assert revision.charter.question == _QUESTION
     assert revision.charter.budget.max_page_reads == 6
     assert project.discovery_event(revision.discovery).payload["data"] == _NOTES
     project.catalogue.decide(
@@ -152,7 +154,15 @@ async def test_discovery_uses_public_tools_and_submits_for_admission(
         operator="operator",
         reason="Explain bias",
     )
-    revised = ScriptedProvider([_SEARCH, {"save_notes": _NOTES}, {"submit_charter": _CHARTER}])
+    revised_notes: dict[str, JsonValue] = {**_NOTES, "questions": [_QUESTION, _FOLLOWUP]}
+    revised = ScriptedProvider(
+        [
+            _SEARCH,
+            {"save_notes": _NOTES},
+            {"save_notes": revised_notes},
+            {"submit_charter": {**_CHARTER, "question_number": 2}},
+        ]
+    )
     replacement = await run_discovery(
         supervisor,
         revised,
@@ -165,7 +175,16 @@ async def test_discovery_uses_public_tools_and_submits_for_admission(
     )
     assert replacement.state is RunState.COMPLETED
     assert "Explain bias" in json.dumps(revised.requests[0]["revision_feedback"])
-    assert project.catalogue.history()[-1].revises == revision.id
+    latest_notes = revised.requests[-1]["latest_notes"]
+    assert isinstance(latest_notes, dict)
+    assert latest_notes["question_options"] == [
+        {"question_number": 1, "question": _QUESTION},
+        {"question_number": 2, "question": _FOLLOWUP},
+    ]
+    revised_revision = project.catalogue.history()[-1]
+    assert revised_revision.revises == revision.id
+    assert revised_revision.charter.question == _FOLLOWUP
+    assert project.discovery_event(revised_revision.discovery).payload["data"] == revised_notes
 
 
 async def test_notes_and_evidence_survive_multiple_budget_pauses(
@@ -186,7 +205,7 @@ async def test_notes_and_evidence_survive_multiple_budget_pauses(
     assert project.catalogue.history() == ()
     second = await run_discovery(
         supervisor,
-        ScriptedProvider([{"inspect_existing": 0}]),
+        ScriptedProvider([_SEARCH]),
         task_id="discovery",
         agent_id="second",
         max_input_tokens=50_000,
@@ -207,7 +226,9 @@ async def test_notes_and_evidence_survive_multiple_budget_pauses(
     )
     assert third.state is RunState.COMPLETED
     assert first.run_id in json.dumps(model.requests[0]["latest_notes"])
-    assert project.catalogue.history()[0].discovery.run_id == first.run_id
+    (revision,) = project.catalogue.history()
+    assert revision.discovery.run_id == first.run_id
+    assert revision.charter.question == _QUESTION
 
 
 async def test_rejects_unsupported_actions_and_surfaces_unresolved_work(
@@ -220,7 +241,8 @@ async def test_rejects_unsupported_actions_and_surfaces_unresolved_work(
             {"submit_charter": _CHARTER},
             {"inspect_existing": -1},
             {"save_notes": _NOTES},
-            {"submit_charter": {**_CHARTER, "question": "Unrecorded question"}},
+            {"submit_charter": {**_CHARTER, "question_number": 0}},
+            {"submit_charter": {**_CHARTER, "question_number": 2}},
             {"submit_charter": _CHARTER},
             {"read_page": {"url": "https://127.0.0.1/", "link_query": ""}},
             {"unresolved": " "},
@@ -232,15 +254,52 @@ async def test_rejects_unsupported_actions_and_surfaces_unresolved_work(
         model,
         task_id="discovery",
         agent_id="researcher",
+        existing_work=(ExistingWork("programme", URL, "Market reports", ""),),
         max_input_tokens=50_000,
         max_output_tokens=4096,
     )
     assert result.state is RunState.COMPLETED and result.output == "No accessible source"
-    assert result.usage.model_calls == 9 and result.usage.page_reads == 1
+    assert result.usage.model_calls == 10 and result.usage.page_reads == 1
     assert project.catalogue.history() == ()
     events = project.journal(result.run_id).read_all()
     assert events[-2].payload["data"] == {"unresolved": "No accessible source"}
-    assert sum(event.kind is EventKind.RESEARCH_CHECKPOINT for event in events) == 8
+    assert sum(event.kind is EventKind.RESEARCH_CHECKPOINT for event in events) == 9
+    assert (
+        sum(
+            "Select a question_number from the latest notes." in str(event.payload.get("data"))
+            for event in events
+        )
+        == 2
+    )
+
+
+async def test_empty_inventory_and_invalid_host_allow_charter_recovery(
+    setup: tuple[ResearchProject, ResearchSupervisor],
+) -> None:
+    project, supervisor = setup
+    model = ScriptedProvider(
+        [
+            '{"action":{"inspect_existing":0}}',
+            _SEARCH,
+            {"save_notes": _NOTES},
+            {"submit_charter": {**_CHARTER, "source_hosts": ["https://example.com/prices"]}},
+            {"submit_charter": _CHARTER},
+        ]
+    )
+    result = await run_discovery(
+        supervisor,
+        model,
+        task_id="discovery",
+        agent_id="researcher",
+        max_input_tokens=50_000,
+        max_output_tokens=4096,
+    )
+    assert result.state is RunState.COMPLETED
+    assert model.requests[0]["existing_work_count"] == 0
+    assert "Invalid action" in json.dumps(model.requests[1]["observations"])
+    assert "source_hosts[0]" in json.dumps(model.requests[-1]["observations"])
+    (revision,) = project.catalogue.history()
+    assert revision.charter.source_hosts == ("example.com",)
 
 
 async def test_checks_inventory_and_model_limits_before_calling(

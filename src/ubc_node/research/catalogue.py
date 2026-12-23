@@ -14,7 +14,7 @@ from typing import cast
 from uuid import uuid4
 
 from ubc_node.core.contracts import JsonValue, RunBudget
-from ubc_node.research.public_web import public_https_url
+from ubc_node.research.public_web import WebReadError, public_https_url
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS charters (
@@ -100,9 +100,16 @@ class Charter:
         ):
             _text(value)
         _items(self.source_hosts, minimum=0)
-        for host in self.source_hosts:
-            if public_https_url(f"https://{host}").host != host:
-                raise ValueError("source hosts must be exact canonical HTTPS host names")
+        for index, host in enumerate(self.source_hosts):
+            try:
+                canonical_host = public_https_url(f"https://{host}").host
+            except WebReadError:
+                canonical_host = None
+            if canonical_host != host:
+                raise ValueError(
+                    f"source_hosts[{index}] must be an exact canonical HTTPS host name "
+                    "such as www.example.org, without a scheme, port, path, or wildcard"
+                )
         for values in (self.methods, self.alternatives, self.completion_criteria, self.risks):
             _items(values)
 
