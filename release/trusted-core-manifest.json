@@ -6,7 +6,7 @@
   },
   "constitution": {
     "path": "CONSTITUTION.md",
-    "sha256": "sha256:c2c85edf2542cf38ca8ab1fe86561454f6c401880921b076bf1cc153e3c0b86b",
+    "sha256": "sha256:36c60a42269519dc43213ab8914150b03ea9aceab92343246a6d54ebc8b9e95d",
     "version": "0.1-draft"
   },
   "dependency_lock": {
